@@ -1,0 +1,71 @@
+name: Build Hamsu (signed APK + AAB)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Download the UI font (optional - the app falls back to the system font)
+        continue-on-error: true
+        run: |
+          mkdir -p app/src/main/assets/www/fonts
+          for u in \
+            "https://cdn.jsdelivr.net/npm/vazirmatn@33.0.3/fonts/webfonts/Vazirmatn%5Bwght%5D.woff2" \
+            "https://cdn.jsdelivr.net/npm/vazirmatn/fonts/webfonts/Vazirmatn%5Bwght%5D.woff2" \
+            "https://github.com/rastikerdar/vazirmatn/raw/master/fonts/webfonts/Vazirmatn%5Bwght%5D.woff2" \
+            "https://cdn.jsdelivr.net/npm/vazirmatn@33.0.3/fonts/webfonts/Vazirmatn-Regular.woff2"; do
+            if curl -fsSL --retry 2 --max-time 60 -o /tmp/font.woff2 "$u" && [ "$(head -c 4 /tmp/font.woff2)" = "wOF2" ]; then
+              cp /tmp/font.woff2 app/src/main/assets/www/fonts/Vazirmatn.woff2
+              echo "font downloaded from $u"
+              break
+            fi
+          done || true
+
+      - name: Build signed release (APK + AAB)
+        run: gradle --no-daemon --stacktrace :app:assembleRelease :app:bundleRelease -PversionCode=${{ github.run_number }}
+
+      - name: Collect outputs
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/release/*.apk dist/Hamsu-release.apk
+          cp app/build/outputs/bundle/release/*.aab dist/Hamsu-release.aab
+          ls -la dist
+
+      - name: Verify the signature
+        continue-on-error: true
+        run: |
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs dist/Hamsu-release.apk
+
+      - name: Upload the signed files
+        uses: actions/upload-artifact@v4
+        with:
+          name: Hamsu-signed-${{ github.run_number }}
+          path: dist/*
+          if-no-files-found: error

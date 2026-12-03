@@ -1,0 +1,51 @@
+plugins {
+    id 'com.android.application'
+}
+
+def ksProps = new Properties()
+def ksFile = rootProject.file('keystore.properties')
+if (ksFile.exists()) {
+    ksFile.withInputStream { ksProps.load(it) }
+}
+
+android {
+    namespace 'ir.hamsu.compass'
+    compileSdk 35
+    buildToolsVersion '35.0.0'
+
+    defaultConfig {
+        applicationId 'ir.hamsu.compass'
+        minSdk 24
+        targetSdk 35
+        // GitHub Actions passes -PversionCode=<run number>, so every build is newer than the last one
+        versionCode((project.findProperty('versionCode') ?: '1') as Integer)
+        versionName '1.0.0'
+    }
+
+    signingConfigs {
+        release {
+            storeFile rootProject.file(ksProps.getProperty('storeFile', 'keystore/hamsu-release.p12'))
+            storeType 'pkcs12'
+            storePassword System.getenv('KEYSTORE_PASSWORD') ?: ksProps.getProperty('storePassword')
+            keyAlias System.getenv('KEY_ALIAS') ?: ksProps.getProperty('keyAlias')
+            keyPassword System.getenv('KEY_PASSWORD') ?: ksProps.getProperty('keyPassword')
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.release
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
+    }
+}
