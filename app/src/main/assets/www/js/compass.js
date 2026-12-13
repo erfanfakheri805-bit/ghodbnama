@@ -5,7 +5,8 @@
   var NS = 'http://www.w3.org/2000/svg';
   var C = 200, R = 178, ORB = 96;
 
-  var wrap, rose, orbit, pointer, itemsG, centerEl;
+  var wrap, rose, orbit, pointer, itemsG, centerEl, cone;
+  var flags = { al: false, near: false }, lastUnc = '';
   var labels = [], nums = [];
   var hd = null, running = false, items = [], selId = null, aligned = false;
   var pool = {};
@@ -85,6 +86,7 @@
 
     // pointer to the selected target
     pointer = el('g', { style: 'display:none' }, svg);
+    cone = el('path', { 'class': 'd-cone', style: 'display:none' }, pointer);
     el('line', { x1: C, y1: C - 92, x2: C, y2: C - 150, 'class': 'd-ptr-line' }, pointer);
     el('path', { d: 'M200 ' + (C - R + 6) + ' L209.5 ' + (C - R + 30) + ' L200 ' + (C - R + 24) + ' L190.5 ' + (C - R + 30) + ' Z', 'class': 'd-ptr-head' }, pointer);
 
@@ -98,6 +100,26 @@
     if (!labels.length) return;
     for (var i = 0; i < 4; i++) labels[i].textContent = H.t('c' + i);
     for (var j = 0; j < nums.length; j++) nums[j].el.textContent = H.nf(nums[j].deg);
+  }
+
+  function applyWrap() {
+    if (wrap) wrap.className = 'dialwrap' + (flags.al ? ' al' : '') + (flags.near ? ' near' : '');
+  }
+
+  /** Shows how sure the direction is: a wedge whose half-angle is the GPS uncertainty; "near" = closer than the GPS error. */
+  function setUnc(u, close) {
+    if (!cone) return;
+    u = Math.max(0, Math.min(90, u || 0));
+    var key = Math.round(u) + (close ? 'c' : '');
+    if (key === lastUnc) return;
+    lastUnc = key;
+    flags.near = !!close;
+    applyWrap();
+    if (u < 3 && !close) { cone.style.display = 'none'; return; }
+    var r1 = 84, r2 = 172, a = polar(r1, -u), b = polar(r2, -u), c = polar(r2, u), d = polar(r1, u);
+    function f(q) { return q[0].toFixed(1) + ' ' + q[1].toFixed(1); }
+    cone.setAttribute('d', 'M' + f(a) + ' L' + f(b) + ' A' + r2 + ' ' + r2 + ' 0 0 1 ' + f(c) + ' L' + f(d) + ' A' + r1 + ' ' + r1 + ' 0 0 0 ' + f(a) + ' Z');
+    cone.style.display = '';
   }
 
   function setCenter(html) { if (centerEl) centerEl.innerHTML = html; }
@@ -167,12 +189,14 @@
       var now = aligned ? a < 8 : a < 4;
       if (now !== aligned) {
         aligned = now;
-        wrap.className = 'dialwrap' + (aligned ? ' al' : '');
+        flags.al = aligned;
+        applyWrap();
         H.emit('aligned', aligned);
       }
     } else if (aligned) {
       aligned = false;
-      wrap.className = 'dialwrap';
+      flags.al = false;
+      applyWrap();
       H.emit('aligned', false);
     }
   }
@@ -182,6 +206,7 @@
     setLabels: setLabels,
     setCenter: setCenter,
     setItems: setItems,
+    setUnc: setUnc,
     start: function () { if (!running) { running = true; window.requestAnimationFrame(frame); } },
     stop: function () { running = false; },
     heading: function () { return hd == null ? 0 : hd; }

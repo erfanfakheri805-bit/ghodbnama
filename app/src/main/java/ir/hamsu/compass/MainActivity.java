@@ -47,6 +47,17 @@ public class MainActivity extends Activity {
     private HeadingProvider heading;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final AtomicBoolean pushPending = new AtomicBoolean(false);
+    private final AtomicBoolean headPending = new AtomicBoolean(false);
+    private volatile float pendHead;
+    private volatile int pendAcc;
+    private final Runnable headRunnable = new Runnable() {
+        public void run() {
+            headPending.set(false);
+            if (web != null) {
+                web.evaluateJavascript("window.__n&&window.__n.h(" + String.format(Locale.US, "%.1f", pendHead) + "," + pendAcc + ")", null);
+            }
+        }
+    };
 
     private final Runnable pushRunnable = new Runnable() {
         public void run() {
@@ -113,7 +124,9 @@ public class MainActivity extends Activity {
 
         heading = new HeadingProvider(this, core, new HeadingProvider.Callback() {
             public void onHeading(float deg, int acc) {
-                js("window.__n&&window.__n.h(" + String.format(Locale.US, "%.1f", deg) + "," + acc + ")");
+                pendHead = deg;
+                pendAcc = acc;
+                if (headPending.compareAndSet(false, true)) handler.post(headRunnable);   // only the newest value is sent
             }
         });
 
@@ -348,6 +361,17 @@ public class MainActivity extends Activity {
         });
     }
 
+    private void requestSms() {
+        runOnUiThread(new Runnable() {
+            public void run() {
+                try {
+                    requestPermissions(new String[]{Manifest.permission.SEND_SMS, Manifest.permission.RECEIVE_SMS}, 14);
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+    }
+
     private void requestNotifications() {
         runOnUiThread(new Runnable() {
             public void run() {
@@ -422,6 +446,9 @@ public class MainActivity extends Activity {
                 case "pin.clear": return core.clearPin(a.optString("pin", ""));
                 case "trail": return core.trail(a.optString("link", ""), a.optString("id", ""));
                 case "perm.bgloc": requestBgLocation(); return OK;
+                case "perm.sms": requestSms(); return OK;
+                case "sms.set": core.setSms(a.optString("link", ""), a.optBoolean("on", false), a.optJSONArray("nums")); return OK;
+                case "diag": return heading.diag();
                 case "mode": core.setMode(a.optString("v", "balanced")); return OK;
                 case "bg": core.setBg(a.optBoolean("on", true)); return OK;
                 case "broker": core.setCustomBroker(a.optString("v", "")); return OK;

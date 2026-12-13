@@ -19,7 +19,7 @@ android {
         targetSdk 35
         // GitHub Actions passes -PversionCode=<run number>, so every build is newer than the last one
         versionCode((project.findProperty('versionCode') ?: '1') as Integer)
-        versionName '1.0.0'
+        versionName '1.1.0'
     }
 
     signingConfigs {

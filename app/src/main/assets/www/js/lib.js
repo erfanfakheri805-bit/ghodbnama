@@ -36,6 +36,8 @@
   H.hAcc = 3;
   H.visible = true;
   H.noSensor = false;
+  H.t0 = Date.now();
+  H.hAt = 0;
 
   // ------------------------------------------------------------------ native bridge
   var NAT = window.HamsuNative || null;
@@ -106,6 +108,7 @@
       back: t('n_back'), backText: t('n_backText'), zin: t('n_zin'), zout: t('n_zout'),
       ring: t('n_ring'), ringText: t('n_ringText'), ringStop: t('n_stop'), meet: t('n_meet'), meetText: t('n_meetText'),
       safetyWarn: t('n_safetyWarn'), safetyWarnText: t('n_safetyWarnText'), safetySos: t('n_safetySos'), safetySosText: t('n_safetySosText'),
+      sms: t('n_sms'), smsText: t('n_smsText'),
       um: t('u_m'), ukm: t('u_km'), uft: t('u_ft'), umi: t('u_mi'), imp: H.S.units === 'imperial', pd: H.digitMap() === FA
     };
     for (var i = 0; i < 6; i++) o['ev' + i] = t('ev' + i);
@@ -175,6 +178,25 @@
   H.norm180 = function (d) { d = ((d % 360) + 360) % 360; return d > 180 ? d - 360 : d; };
   H.dir8 = function (deg) { return H.t('dir' + (Math.round((((deg % 360) + 360) % 360) / 45) % 8)); };
   H.QIBLA = { lat: 21.422487, lon: 39.826206 };
+
+
+  // ------------------------------------------------------------------ GPS smoothing (Kalman filter per device)
+  H.Kf = function () { this.v = -1; this.lat = 0; this.lon = 0; this.t = 0; };
+  H.Kf.prototype.step = function (lat, lon, acc, ts, speed) {
+    acc = Math.max(+acc || 15, 3);
+    ts = ts || Date.now();
+    if (this.v < 0) { this.lat = lat; this.lon = lon; this.v = acc * acc; this.t = ts; return; }
+    if (ts <= this.t) return;                                  // the same fix again: nothing new to learn
+    var dt = Math.min(120, (ts - this.t) / 1000);
+    this.t = ts;
+    var q = Math.max(0.6, +speed || 0);                        // how far the device may have moved (m/s)
+    this.v += dt * q * q;
+    var k = this.v / (this.v + acc * acc);
+    this.lat += k * (lat - this.lat);
+    this.lon += k * (lon - this.lon);
+    this.v *= (1 - k);
+  };
+  H.Kf.prototype.sigma = function () { return Math.sqrt(Math.max(this.v, 0)); };
 
   // ------------------------------------------------------------------ icons
   var P = {
@@ -255,8 +277,8 @@
     Mock = (function () {
       var st = {
         me: { id: 'mock01', name: 'Ali', emoji: '' }, settings: { mode: 'balanced', bg: true, broker: '', ringOk: true, pin: false }, links: [],
-        loc: { lat: 35.6892, lon: 51.3890, acc: 6, ts: Date.now() }, conn: { s: 'on', broker: 'broker.emqx.io' },
-        perm: { loc: true, bg: false, notif: true, gps: true }, svc: false, ringing: false, safety: 0, now: Date.now()
+        loc: { lat: 35.6892, lon: 51.3890, acc: 6, ts: Date.now() }, conn: { s: 'on', broker: 'broker.emqx.io', n: 2, list: [{ u: 'broker.emqx.io · wss', s: 'on', f: 0, ms: 420 }, { u: 'broker.hivemq.com · ssl', s: 'on', f: 0, ms: 610 }, { u: 'test.mosquitto.org · tcp', s: 'off', f: 2, ms: 0 }] }, net: true,
+        perm: { loc: true, bg: false, notif: true, gps: true, sms: false, rsms: false }, svc: false, ringing: false, safety: 0, now: Date.now()
       };
       var ui = '{}', pin = '';
       try { ui = localStorage.getItem('hamsu_ui') || '{}'; } catch (e) { /* ignore */ }
@@ -311,6 +333,9 @@
           for (var i = 12; i >= 0; i--) out.push([now - i * 45000, base.a - i * 0.00045, base.o - i * 0.0006 + Math.sin(i) * 0.00012]);
           return out;
         },
+        'perm.sms': function () { st.perm.sms = true; st.perm.rsms = true; push(); return {}; },
+        'sms.set': function (a) { var l = find(a.link); if (l) { l.smsOn = !!a.on; l.sms = a.nums || []; } push(); return {}; },
+        'diag': function () { return { src: 'rotation', hz: 28, acc: 3, rv: true, mag: true, accel: true, gyro: true }; },
         'paste': function () { return { v: '' }; },
         'ver': function () { return { v: '1.0.0-preview', sdk: 0, pkg: 'ir.hamsu.compass' }; },
         'reset': function () { st.links = []; ui = '{}'; try { localStorage.removeItem('hamsu_ui'); } catch (e) { /* ignore */ } push(); return {}; }
@@ -342,7 +367,7 @@
       H.emit('state', st);
       if (st && st.evq) { for (var i = 0; i < st.evq.length; i++) H.emit('event', st.evq[i]); }
     },
-    h: function (d, a) { H.heading = d; H.hAcc = a; H.emit('heading', d); },
+    h: function (d, a) { H.heading = d; H.hAcc = a; H.hAt = Date.now(); H.emit('heading', d); },
     e: function (ev) { H.emit('event', ev); },
     v: function (vis) { H.visible = !!vis; H.emit('vis', H.visible); },
     ns: function () { H.noSensor = true; H.emit('state', H.N); }

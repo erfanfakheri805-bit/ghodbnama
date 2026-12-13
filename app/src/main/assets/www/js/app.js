@@ -199,6 +199,7 @@
     H.applyLang();
     H.buildCompass();
     H.syncZones();
+    if (H.CFG.relayUrl && !((U.net().settings || {}).broker)) H.call('broker', { v: H.CFG.relayUrl });
     if (window.matchMedia) {
       try { window.matchMedia('(prefers-color-scheme: dark)').addListener(function () { if (H.S.theme === 'auto') H.applyLook(); }); } catch (e) { /* ignore */ }
     }
@@ -206,6 +207,8 @@
     H.go(H.S.tab || 'compass');
     if ((U.net().settings || {}).pin) H.pin.lock();
     setInterval(function () { if (H.visible) U.render(); }, 1000);
+    setInterval(function () { if (H.visible && H.S.tab === 'compass') H.autoLocate(); }, 30000);
+    H.autoLocate();
   }
   init();
 })();

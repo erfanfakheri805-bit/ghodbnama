@@ -100,6 +100,7 @@
       U.li({ ic: 'share', t: t('share_code'), a: 'code-send', d: { l: id }, go: false }) +
       U.li({ ic: 'eye', t: t('show_code'), a: 'code-show', d: { l: id } }) +
       U.li({ ic: 'edit', t: t('rename'), a: 'circle-rename', d: { l: id } }) +
+      U.li({ ic: 'phone', t: t('sms_t'), s: t('sms_row', { n: H.nf((l.sms || []).length) }), a: 'sms-open', d: { l: id } }) +
       U.li({ ic: act ? 'pause' : 'play', t: act ? t('pause_sharing') : t('resume_sharing'), a: 'circle-share', d: { l: id }, go: false }) +
       U.li({ ic: 'trash', t: t('leave_circle'), a: 'circle-leave', d: { l: id }, cls: 'danger', go: false }) + '</div>');
   };
@@ -420,20 +421,104 @@
   A['srv-save'] = function () { var c = U.top(); H.call('broker', { v: c.el.querySelector('#srv').value.trim() }); U.close(c); U.toast(t('c_wait')); };
   A['srv-auto'] = function () { H.call('broker', { v: '' }); U.close(); U.toast(t('c_wait')); };
 
-  S.conn = function () {
-    var ctl = U.sheet('', {});
+  S.diag = function () {
+    var ctl = U.sheet('', { full: true });
+    function report() {
+      var n = U.net(), cn = n.conn || { list: [] }, me = n.loc, info = H.call('diag') || {};
+      var L = ['Hamsu ' + (H.version || ''), 'internet: ' + (n.net === false ? 'NO' : 'yes'), 'relays: ' + (cn.n || 0) + ' connected'];
+      (cn.list || []).forEach(function (c) { L.push('  ' + c.u + ' = ' + c.s + (c.ms ? ' ' + c.ms + 'ms' : '') + (c.f ? ' fails=' + c.f : '')); });
+      L.push('sensor: ' + (info.src || '?') + ' hz=' + (info.hz || 0) + ' acc=' + info.acc + ' rv=' + info.rv + ' gyro=' + info.gyro + ' mag=' + info.mag);
+      L.push('heading: ' + (H.heading == null ? 'none' : Math.round(H.heading)));
+      L.push('gps: ' + (me ? '±' + Math.round(me.acc) + ' m' : 'no fix'));
+      return L.join('\n');
+    }
     function fill() {
-      var n = U.net(), cn = n.conn || { s: 'off', broker: '' }, st = n.settings || {};
-      var txt = cn.s === 'on' ? t('c_on') : (cn.s === 'connecting' ? t('c_wait') : t('c_off'));
-      ctl.el.innerHTML = '<div class="grab"></div>' + head(t('s_conn')) + '<div class="card m12">' +
-        '<div class="kv"><span class="muted">' + esc(t('status')) + '</span><b>' + esc(txt) + '</b></div>' +
-        '<div class="kv"><span class="muted">' + esc(t('s_server')) + '</span><b class="ltr">' + esc(cn.broker || (st.broker || t('s_server_auto'))) + '</b></div>' +
+      var n = U.net(), cn = n.conn || { s: 'off', list: [] }, me = U.myLoc(), info = H.call('diag') || {};
+      var rows = (cn.list || []).map(function (c) {
+        var st = c.s === 'on' ? t('rl_on') + (c.ms ? ' · ' + H.nf(c.ms) + ' ms' : '') : (c.s === 'connecting' ? t('rl_try') : t('rl_off') + (c.f ? ' ×' + H.nf(c.f) : ''));
+        return '<div class="rl"><i class="' + esc(c.s) + '"></i><div class="grow"><div class="b ell ltr">' + esc(c.u) + '</div><div class="muted xs">' + esc(st) + '</div></div></div>';
+      }).join('');
+      var hd = H.heading == null ? '—' : H.nf(Math.round(H.heading) % 360) + '°';
+      var srcName = info.src === 'rotation' ? t('src_rotation') : (info.src === 'accmag' ? t('src_accmag') : t('src_none'));
+      ctl.el.innerHTML = '<div class="grab"></div>' + head(t('diag_t')) +
+        '<div class="card m12"><div class="kv"><span class="muted">' + esc(t('diag_net')) + '</span><b>' + esc(n.net === false ? t('diag_net_no') : t('diag_net_ok')) + '</b></div>' +
+        '<div class="kv"><span class="muted">' + esc(t('s_server')) + '</span><b>' + esc(cn.s === 'on' ? t('c_on') : (cn.s === 'connecting' ? t('c_wait') : t('c_off'))) + '</b></div>' +
         '<div class="kv"><span class="muted">' + esc(t('enc')) + '</span><b>AES-256-GCM</b></div></div>' +
-        '<div class="hint m12">' + esc(t('conn_note')) + '</div><div class="m16"><button class="btn block" data-a="conn-retry">' + icon('refresh', 18) + esc(t('retry')) + '</button></div>';
+        '<div class="sec">' + esc(t('diag_relays')) + '</div><div class="card"><div class="hint">' + esc(t('diag_relays_s')) + '</div><div class="m8">' + rows + '</div></div>' +
+        '<div class="sec">' + esc(t('diag_compass')) + '</div><div class="card"><div class="bigdeg">' + esc(hd) + '</div>' +
+        '<div class="kv"><span class="muted">' + esc(t('diag_src')) + '</span><b>' + esc(srcName) + '</b></div>' +
+        '<div class="kv"><span class="muted">' + esc(t('diag_hz')) + '</span><b>' + H.nf(info.hz || 0) + '</b></div>' +
+        '<div class="kv"><span class="muted">' + esc(t('diag_acc')) + '</span><b>' + esc(t('acc' + (info.acc == null ? 3 : info.acc))) + '</b></div></div>' +
+        '<div class="sec">' + esc(t('diag_gps')) + '</div><div class="card"><div class="kv"><span class="muted">' + esc(t('diag_gpsacc')) + '</span><b>' + esc(n.loc ? '±' + H.fmtDistS(n.loc.acc || 0) : t('diag_nofix')) + '</b></div>' +
+        '<div class="kv"><span class="muted">' + esc(t('diag_filtered')) + '</span><b>' + esc(me ? '±' + H.fmtDistS(me.sig || 0) : '—') + '</b></div></div>' +
+        '<div class="m16"><button class="btn block" data-a="conn-retry">' + icon('refresh', 18) + esc(t('retry')) + '</button>' +
+        '<button class="btn ghost block" data-a="diag-copy">' + icon('copy', 18) + esc(t('diag_copy')) + '</button></div><div class="hint m12">' + esc(t('conn_note')) + '</div><div class="pad-b"></div>';
     }
     ctl.refresh = fill;
+    ctl.report = report;
+    var iv = setInterval(function () { if (!H.touching) fill(); }, 800);
+    ctl.onClose = function () { clearInterval(iv); };
     fill();
   };
+  S.conn = S.diag;
+  A['diag-copy'] = function () { var c = U.top(); if (c && c.report) { H.copy(c.report()); U.toast(t('diag_copied')); } };
+
+  // ------------------------------------------------------------------ offline backup by SMS (per circle)
+  S.sms = function (lid) {
+    var l = U.findLink(lid);
+    if (!l || demoBlock(l)) return;
+    var ctl = U.sheet('', {});
+    ctl.nums = (l.sms || []).slice();
+    ctl.on = !!l.smsOn;
+    ctl.save = function () { H.call('sms.set', { link: lid, on: ctl.on, nums: ctl.nums }); };
+    function fill(force) {
+      if (!force && document.activeElement && ctl.el.contains(document.activeElement) && document.activeElement.tagName === 'INPUT') return;
+      var p = U.perm();
+      ctl.el.innerHTML = '<div class="grab"></div>' + head(t('sms_t'), t('sms_s')) +
+        '<div class="card m12"><div class="row"><div class="grow"><div class="h3">' + esc(t('sms_on')) + '</div></div>' + U.sw(ctl.on, 'sms-tog') + '</div></div>' +
+        '<div class="card"><div class="h3">' + esc(t('sms_nums')) + '</div><div class="m8">' + (ctl.nums.length ? ctl.nums.map(function (n, i) {
+          return '<div class="numrow"><b class="grow ltr">' + esc(n) + '</b><button class="ibtn sm" data-a="sms-del" data-i="' + i + '">' + icon('x', 16) + '</button></div>';
+        }).join('') : '<div class="hint">—</div>') + '</div>' +
+        '<div class="row m12"><input class="in ltr grow" id="smsIn" inputmode="tel" maxlength="16" placeholder="' + esc(t('sms_ph')) + '"><button class="btn" style="margin-inline-start:8px" data-a="sms-add">' + esc(t('sms_add')) + '</button></div></div>' +
+        '<div class="list m12">' +
+        U.li({ ic: p.sms ? 'check' : 'alert', t: t('sms_perm_send'), a: 'perm-sms', go: false, post: p.sms ? '' : '<span class="tag warn">' + esc(t('allow')) + '</span>' }) +
+        U.li({ ic: p.rsms ? 'check' : 'alert', t: t('sms_perm_recv'), a: 'perm-sms', go: false, post: p.rsms ? '' : '<span class="tag warn">' + esc(t('allow')) + '</span>' }) + '</div>' +
+        '<div class="hint m12">' + esc(t('sms_note')) + '</div><div class="pad-b"></div>';
+    }
+    ctl.refresh = function () { fill(false); };
+    ctl.fill = fill;
+    fill(true);
+  };
+  A['sms-tog'] = function () {
+    var c = U.top();
+    c.on = !c.on;
+    c.save();
+    c.fill(true);
+    if (c.on && !U.perm().sms) U.toast(t('sms_perm_send'));
+  };
+  A['sms-add'] = function () {
+    var c = U.top(), inp = c.el.querySelector('#smsIn'), v = inp.value.replace(/[^0-9+۰-۹]/g, '');
+    if (v.length < 5 || c.nums.length >= 5) { U.toast(t('failed')); return; }
+    c.nums.push(v);
+    c.save();
+    c.fill(true);
+  };
+  A['sms-del'] = function (el) {
+    var c = U.top();
+    c.nums.splice(+D(el, 'i'), 1);
+    c.save();
+    c.fill(true);
+  };
+  A['sms-pick'] = function () {
+    var ls = (U.net().links || []);
+    U.close();
+    if (!ls.length) { U.toast(t('need_circle')); return; }
+    if (ls.length === 1) { S.sms(ls[0].id); return; }
+    U.sheet(head(t('sms_t'), t('sms_pick')) + '<div class="list m12">' + ls.map(function (l) {
+      return U.li({ ic: 'users', t: l.name, s: t('sms_row', { n: H.nf((l.sms || []).length) }), a: 'sms-open', d: { l: l.id } });
+    }).join('') + '</div>');
+  };
+  A['sms-open'] = function (el) { var id = D(el, 'l'); U.close(); setTimeout(function () { S.sms(id); }, 120); };
 
   S.privacy = function () {
     U.sheet(head(t('s_privacy')) + '<div class="flow m12"><p>' + esc(t('pv_1')) + '</p><p>' + esc(t('pv_2')) + '</p><p>' + esc(t('pv_3')) + '</p><p>' + esc(t('pv_4')) + '</p><p>' + esc(t('pv_5')) + '</p></div>');
@@ -537,6 +622,16 @@
     function chk(ok, ttl, sub, act) {
       return '<div class="li static"><div class="ic" style="color:' + (ok ? 'var(--good)' : 'var(--warn)') + '">' + icon(ok ? 'check' : 'alert', 20) + '</div><div class="tx"><div class="tt">' + esc(ttl) + '</div><div class="sb wrapt">' + esc(sub) + '</div></div>' + (act || '') + '</div>';
     }
+    function watchRows() {
+      var out = '';
+      U.links().forEach(function (l) {
+        if (l.demo) return;
+        U.visible(l).forEach(function (m) {
+          out += '<div class="mrow" style="cursor:default">' + U.av(m.id, U.name(m), m.m, U.mstate(m)) + '<div class="grow" style="margin:0 12px"><div class="b ell">' + esc(U.name(m)) + '</div><div class="muted xs ell">' + esc(l.name) + '</div></div>' + U.sw(!!m.wo, 'watch-tog', { l: l.id, id: m.id }) + '</div>';
+        });
+      });
+      return out || '<div class="hint m8">' + esc(t('watch_none')) + '</div>';
+    }
     function fill() {
       var n = U.net(), st = n.settings || {}, p = U.perm(), ps = H.protScore(), now = Date.now();
       var sharing = ps.ok[5];
@@ -552,12 +647,24 @@
         chk(st.ringOk !== false, t('pc_ring'), t('pc_ring_s'), U.sw(st.ringOk !== false, 'tog-ringok')) +
         '<div class="li static"><div class="ic">' + icon('battery', 20) + '</div><div class="tx"><div class="tt">' + esc(t('pc_batt')) + '</div><div class="sb wrapt">' + esc(t('pc_batt_s')) + '</div></div><button class="btn sm ghost" data-a="battery">' + esc(t('open')) + '</button></div>' +
         '</div>' +
+        '<div class="list m12">' + U.li({ ic: 'phone', t: t('sms_t'), s: t('sms_s'), a: 'sms-pick' }) + '</div>' +
+        '<div class="sec">' + esc(t('watch_t')) + '</div><div class="card"><div class="hint">' + esc(t('watch_s')) + '</div>' + watchRows() + '</div>' +
         '<div class="sec">' + esc(t('pc_how')) + '</div><div class="card"><div class="flow"><p>' + esc(t('ph_1')) + '</p><p>' + esc(t('ph_2')) + '</p><p>' + esc(t('ph_3')) + '</p></div>' +
         '<div class="note warn"><div class="ic">' + icon('info', 18) + '</div><div class="grow">' + esc(t('ph_limit')) + '</div></div></div>' +
         '<div class="list m16">' + U.li({ ic: 'timer', t: t('safety_t'), s: (n.safety && n.safety > now) ? t('safety_running', { t: H.fmtDur((n.safety - now) / 1000) }) : t('safety_s'), a: 'safety-open2' }) + '</div><div class="pad-b"></div>';
     }
     ctl.refresh = fill;
     fill();
+  };
+  A['watch-tog'] = function (el) {
+    var l = D(el, 'l'), id = D(el, 'id'), m = U.findMember(l, id);
+    if (!m) return;
+    var v = m.wo ? 0 : 5;
+    H.call('mem.watch', { link: l, id: id, m: v });
+    m.wo = v;
+    var c = U.top();
+    if (c && c.refresh) c.refresh();
+    if (v && !((U.net().perm || {}).notif)) U.toast(t('notif_needed'));
   };
   A['safety-open2'] = function () { U.close(); setTimeout(S.safety, 150); };
 

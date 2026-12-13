@@ -55,6 +55,7 @@
   }
 
   R.all = function () {
+    U.updateFilters();
     var n = U.net();
     if (n.conn && n.conn.s !== 'off') offSince = 0;
     else if (!offSince) offSince = Date.now();
@@ -114,8 +115,12 @@
     if (!p.loc) out += banner('warn', 'gps', t('b_loc'), '<button class="btn sm" data-a="perm-loc">' + esc(t('allow')) + '</button>');
     else if (!p.gps) out += banner('warn', 'gps', t('b_gps'));
     else if (!U.myLoc()) out += banner('', 'gps', t('b_finding'));
+    if (n.net === false) out += banner('warn', 'wifi', t('b_nonet'));
     if (H.noSensor) out += banner('bad', 'compass', t('b_nosensor'));
     else if (H.native && H.heading != null && H.hAcc <= 1) out += banner('warn', 'refresh', t('b_calib'));
+    if (!H.noSensor && H.native && H.visible && now - Math.max(H.hAt || 0, H.t0) > 3500) {
+      out += banner('warn', 'compass', t('b_sensor_stall'), '<button class="btn sm ghost" data-a="diag-open">' + esc(t('open')) + '</button>');
+    }
     if ((n.links || []).length && n.conn && n.conn.s === 'off' && offSince && now - offSince > 7000) {
       out += banner('warn', 'wifi', t('b_offline'), '<button class="btn sm ghost" data-a="conn-retry">' + esc(t('retry')) + '</button>');
     }
@@ -128,8 +133,9 @@
     U.links().forEach(function (l) {
       U.visible(l).forEach(function (m) {
         if (!m.h || m.x) return;
+        var q = U.mpos(l.id, m);
         out.push({
-          id: l.id + ':' + m.id, bearing: H.bearing(me.lat, me.lon, m.a, m.o), label: m.m || H.initial(U.name(m)),
+          id: l.id + ':' + m.id, bearing: H.bearing(me.lat, me.lon, q.lat, q.lon), label: m.m || H.initial(U.name(m)),
           color: H.hue(m.id), sel: cur.k === 'm' && cur.link === l.id && cur.id === m.id, stale: U.mstate(m) !== 'live'
         });
       });
@@ -160,9 +166,9 @@
     var tg = U.target(), nav = U.nav(tg), h = H.heading, c;
     if (tg && nav) {
       var d = H.fmtDist(nav.dist), gone = tg.m && U.isGone(tg.m), tr = (tg.m && gone) ? 0 : trendFor(tg, nav);
-      c = '<div class="nm ell">' + esc(tg.name) + '</div><div class="big">' + d.v + '<small>' + esc(d.u) + '</small></div><div class="sub">' +
-        esc(H.dir8(nav.bearing)) + ' ' + H.nf(Math.round(nav.bearing) % 360) + '°' +
-        (tr ? '<span class="trd ' + (tr < 0 ? 'dn' : 'up') + '">' + (tr < 0 ? '↓' : '↑') + '</span>' : '') + '</div>' +
+      var sub = nav.close && !gone ? esc(t('very_close')) : esc(H.dir8(nav.bearing)) + ' ' + H.nf(Math.round(nav.bearing) % 360) + '°' +
+        (tr ? '<span class="trd ' + (tr < 0 ? 'dn' : 'up') + '">' + (tr < 0 ? '↓' : '↑') + '</span>' : '');
+      c = '<div class="nm ell">' + esc(tg.name) + '</div><div class="big">' + d.v + '<small>' + esc(d.u) + '</small></div><div class="sub">' + sub + '</div>' +
         (gone ? '<div class="sub gonet">' + esc(t('last_known')) + '</div>' : '');
     } else if (tg) {
       c = '<div class="nm ell">' + esc(tg.name) + '</div><div class="sub">' + esc(tg.lat == null ? t('st_noloc') : t('b_finding_s')) + '</div>';
@@ -171,9 +177,13 @@
       c = '<div class="big">' + H.nf(hh) + '°</div><div class="sub">' + esc(h == null ? t('c0') : H.dir8(hh)) + '</div>';
     }
     if (c !== lastCenter) { lastCenter = c; H.Dial.setCenter(c); }
+    H.Dial.setUnc(nav ? nav.unc : 0, !!(nav && nav.close));
 
     var g = U.$('guide'), gh = '', gc = 'guide hide';
-    if (tg && nav && h != null) {
+    if (tg && nav && nav.close) {
+      gc = 'guide';
+      gh = '<span style="display:inline-flex">' + icon('target', 18) + '</span>' + esc(t('g_close', { n: H.nf(Math.max(1, Math.round(nav.sig))) }));
+    } else if (tg && nav && h != null) {
       var rel = H.norm180(nav.bearing - h), a = Math.abs(rel), n = H.nf(Math.round(a));
       var txt = a < 6 ? t('g_ahead') : (a > 160 ? t('g_back') : (rel > 0 ? t('g_right', { n: n }) : t('g_left', { n: n })));
       gc = 'guide' + (a < 6 ? ' al' : '');
@@ -238,7 +248,8 @@
     h += chip(cur.k === 'q', '<div class="ci">🕋</div>', t('qibla'), distText(H.QIBLA.lat, H.QIBLA.lon), 'data-a="pick" data-k="q"');
     U.links().forEach(function (l) {
       U.visible(l).forEach(function (m) {
-        var sub = m.h ? ((U.isGone(m) ? '📴 ' : '') + distText(m.a, m.o)) : t('st_noloc');
+        var q = m.h ? U.mpos(l.id, m) : null;
+        var sub = m.h ? ((U.isGone(m) ? '📴 ' : '') + distText(q.lat, q.lon)) : t('st_noloc');
         h += chip(cur.k === 'm' && cur.link === l.id && cur.id === m.id, U.av(m.id, U.name(m), m.m, U.mstate(m), 'sm'), U.name(m), sub,
           'data-a="pick" data-k="m" data-l="' + esc(l.id) + '" data-id="' + esc(m.id) + '"');
       });
@@ -282,7 +293,7 @@
   function memberRow(l, m) {
     var st = U.mstate(m), sub = [];
     sub.push(U.stateText(m));
-    if (m.h && !m.x) { var d = distText(m.a, m.o); if (d) sub.push(d); }
+    if (m.h && !m.x) { var q = U.mpos(l.id, m), d = distText(q.lat, q.lon); if (d) sub.push(d); }
     if (m.b >= 0) sub.push('🔋 ' + H.nf(m.b) + '%');
     return '<div class="mrow" data-a="pick" data-k="m" data-l="' + esc(l.id) + '" data-id="' + esc(m.id) + '">' + U.av(m.id, U.name(m), m.m, st) +
       '<div class="grow" style="margin:0 12px"><div class="b ell">' + esc(U.name(m)) + '</div><div class="muted xs ell">' + esc(sub.join(' · ')) + '</div></div>' +
@@ -426,7 +437,7 @@
 
     var cn = n.conn || { s: 'off', broker: '' };
     h += '<div class="sec">' + esc(t('s_adv')) + '</div><div class="list">' +
-      U.li({ ic: 'wifi', t: t('s_conn'), s: cn.s === 'on' ? (t('c_on') + ' · ' + cn.broker) : (cn.s === 'connecting' ? t('c_wait') : t('c_off')), a: 'conn-open' }) +
+      U.li({ ic: 'wifi', t: t('s_diag'), s: cn.s === 'on' ? (t('c_on') + ' · ' + H.nf(cn.n || 1) + ' ' + t('diag_relays_n')) : (cn.s === 'connecting' ? t('c_wait') : t('c_off')), a: 'diag-open' }) +
       U.li({ ic: 'lock', t: t('s_server'), s: st.broker ? st.broker : t('s_server_auto'), a: 'server-open' }) +
       U.li({ ic: 'trash', t: t('s_reset'), a: 'reset', cls: 'danger', go: false }) + '</div>';
 
@@ -448,6 +459,7 @@
   }
   A['perm-loc'] = function () { ask('loc'); };
   A['perm-notif'] = function () { ask('notif'); };
+  A['perm-sms'] = function () { ask('sms'); };
   A['perm-bgloc'] = function () { ask('bgloc'); U.toast(t('bgloc_hint')); };
   A['tab'] = function (el) { H.go(el.getAttribute('data-v')); H.vibrate(8); };
   A['pick'] = function (el) {
@@ -518,7 +530,9 @@
     else if (a.link && a.mid) U.pick({ k: 'm', link: a.link, id: a.mid });
   };
   A['conn-retry'] = function () { H.call('reconnect'); U.toast(t('c_wait')); };
-  A['conn-open'] = function () { H.sheets.conn(); };
+  A['conn-open'] = function () { H.sheets.diag(); };
+  A['diag-open'] = function () { H.sheets.diag(); };
+  A['sms-open'] = function (el) { H.sheets.sms(el.getAttribute('data-l')); };
 
   A['create-open'] = function () { H.sheets.create(); };
   A['join-open'] = function () { H.sheets.join(); };

@@ -106,7 +106,30 @@
     for (var i = 0; i < l.length; i++) { if (l[i].id === id) return l[i]; }
     return null;
   };
-  U.myLoc = function () { return U.net().loc || null; };
+  // ---- smoothed positions: raw GPS jumps by several metres; a Kalman filter per device gives a steadier direction
+  var filt = {};
+  function kf(key) { return filt[key] || (filt[key] = new H.Kf()); }
+  U.updateFilters = function () {
+    var me = U.net().loc;
+    if (me) kf('me').step(me.lat, me.lon, me.acc || 15, me.ts, 0);
+    U.links().forEach(function (l) {
+      (l.mem || []).forEach(function (m) {
+        if (m.h && !m.x) kf(l.id + ':' + m.id).step(m.a, m.o, m.c || 20, m.t || m.s, m.v);
+      });
+    });
+  };
+  U.myLoc = function () {
+    var raw = U.net().loc;
+    if (!raw) return null;
+    var k = filt.me;
+    if (!k || k.v < 0) return { lat: raw.lat, lon: raw.lon, acc: raw.acc || 0, sig: raw.acc || 10, ts: raw.ts };
+    return { lat: k.lat, lon: k.lon, acc: raw.acc || 0, sig: k.sigma(), ts: raw.ts };
+  };
+  U.mpos = function (lid, m) {
+    var f = filt[lid + ':' + m.id];
+    if (f && f.v >= 0 && m.h && !m.x) return { lat: f.lat, lon: f.lon };
+    return { lat: m.a, lon: m.o };
+  };
   U.name = function (m) { return m.al || m.n || '?'; };
   U.visible = function (l) { return (l.mem || []).filter(function (m) { return !m.hid; }); };
   U.findMember = function (lid, id) {
@@ -170,9 +193,10 @@
     if (tg.k === 'm') {
       var m = U.findMember(tg.link, tg.id), l = U.findLink(tg.link);
       if (m && l && !m.hid) {
+        var f = filt[l.id + ':' + m.id], ok = m.h && !m.x && f && f.v >= 0;
         return {
           k: 'm', id: m.id, link: l.id, circle: l.name, m: m, name: U.name(m), emoji: m.m || '',
-          lat: m.h ? m.a : null, lon: m.h ? m.o : null, color: H.hue(m.id), demo: !!l.demo
+          lat: m.h ? (ok ? f.lat : m.a) : null, lon: m.h ? (ok ? f.lon : m.o) : null, sig: ok ? f.sigma() : (m.c || 15), color: H.hue(m.id), demo: !!l.demo
         };
       }
     }
@@ -181,13 +205,28 @@
   U.nav = function (tg) {
     var me = U.myLoc();
     if (!me || !tg || tg.lat == null) return null;
-    return { bearing: H.bearing(me.lat, me.lon, tg.lat, tg.lon), dist: H.dist(me.lat, me.lon, tg.lat, tg.lon) };
+    var d = H.dist(me.lat, me.lon, tg.lat, tg.lon);
+    var sig = Math.sqrt((me.sig || 0) * (me.sig || 0) + (tg.sig || 0) * (tg.sig || 0));
+    var unc = Math.min(90, Math.atan2(sig, Math.max(d, 1)) * 180 / Math.PI);
+    return { bearing: H.bearing(me.lat, me.lon, tg.lat, tg.lon), dist: d, sig: sig, unc: unc, close: d < Math.max(6, 1.3 * sig) };
   };
   U.pick = function (tg) {
     H.S.target = tg;
     H.saveUi();
     H.go('compass');
     H.vibrate(15);
+    H.autoLocate();
+  };
+
+  // asking the other phone for live updates automatically (at most once every 4 minutes per person)
+  var lastLocate = {};
+  H.autoLocate = function () {
+    var tg = U.target();
+    if (!tg || tg.k !== 'm' || tg.demo) return;
+    var key = tg.link + ':' + tg.id, now = Date.now();
+    if (now - (lastLocate[key] || 0) < 240000) return;
+    lastLocate[key] = now;
+    H.call('event', { link: tg.link, ty: 7, to: tg.id });
   };
 
   U.perm = function () { return U.net().perm || { loc: true, notif: true, gps: true }; };

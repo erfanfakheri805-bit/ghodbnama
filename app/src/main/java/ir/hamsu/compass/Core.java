@@ -14,6 +14,9 @@ import android.content.pm.PackageManager;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.media.AudioAttributes;
 import android.media.AudioManager;
 import android.media.MediaPlayer;
@@ -22,6 +25,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Looper;
+import android.telephony.SmsManager;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -54,12 +58,16 @@ final class Core {
 
     /** Public MQTT brokers tried in order. Payloads are end-to-end encrypted, so the broker only sees noise. */
     static final String[] BROKERS = {
+            "wss://broker.emqx.io:8084/mqtt",
             "ssl://broker.emqx.io:8883",
+            "wss://broker.hivemq.com:8884/mqtt",
             "ssl://broker.hivemq.com:8883",
             "tcp://broker.emqx.io:1883",
             "tcp://broker.hivemq.com:1883",
+            "wss://test.mosquitto.org:8081",
             "ssl://test.mosquitto.org:8886",
             "tcp://test.mosquitto.org:1883",
+            "wss://mqtt.eclipseprojects.io:443/mqtt",
             "tcp://mqtt.eclipseprojects.io:1883"
     };
 
@@ -106,6 +114,10 @@ final class Core {
         final Map<String, Integer> prox = new HashMap<String, Integer>();
         final Map<String, Integer> far = new HashMap<String, Integer>();
         final Map<String, Integer> watch = new HashMap<String, Integer>();
+        boolean smsOn;
+        final List<String> sms = new ArrayList<String>();
+        long lastSms, smsDayStart;
+        int smsDay;
     }
 
     static final class Zone {
@@ -143,11 +155,20 @@ final class Core {
     private long lastLocTry;
     private String locSig = "";
 
-    private Mqtt mqtt;
-    private boolean connecting;
-    private int bIdx, fails;
-    private long nextTry;
-    private String conn = "off", brokerLabel = "";
+    static final class Conn {
+        String uri = "", label = "";
+        Mqtt m;
+        String state = "off";               // off | connecting | on
+        int fails;
+        long nextTry, ms;
+    }
+
+    private static final int WANT_CONN = 3;
+    private final List<Conn> conns = new ArrayList<Conn>();
+    private boolean hasNet = true;
+    private long noNetSince, noRelaySince;
+    private ConnectivityManager cm;
+    private ConnectivityManager.NetworkCallback netCb;
 
     private boolean running, dirty;
     private long lastSave;
@@ -213,7 +234,6 @@ final class Core {
         ringOk = sp.getBoolean("ringOk", true);
         custom = sp.getString("custom", "");
         ui = sp.getString("ui", "{}");
-        bIdx = sp.getInt("bIdx", 0);
         pinHash = sp.getString("pinH", "");
         pinSalt = sp.getString("pinS", "");
         safetyAt = sp.getLong("safetyAt", 0);
@@ -253,6 +273,14 @@ final class Core {
         L.share = o.optBoolean("share", true);
         L.until = o.optLong("until", 0);
         L.created = o.optLong("created", 0);
+        L.smsOn = o.optBoolean("smsOn", false);
+        JSONArray sa = o.optJSONArray("sms");
+        if (sa != null) {
+            for (int i = 0; i < sa.length(); i++) {
+                String nn = sa.optString(i, "");
+                if (nn.length() > 0) L.sms.add(nn);
+            }
+        }
         long now = System.currentTimeMillis();
         JSONArray ms = o.optJSONArray("mem");
         if (ms != null) {
@@ -346,6 +374,10 @@ final class Core {
         put(o, "share", L.share);
         put(o, "until", L.until);
         put(o, "created", L.created);
+        put(o, "smsOn", L.smsOn);
+        JSONArray sa = new JSONArray();
+        for (String nn : L.sms) sa.put(nn);
+        put(o, "sms", sa);
         if (persist) put(o, "kh", Crypto.hex(L.key));
         JSONArray ms = new JSONArray();
         for (Member m : L.mem.values()) ms.put(memberJson(L, m, persist));
@@ -432,17 +464,33 @@ final class Core {
     }
 
     synchronized void reconnect() {
-        final Mqtt m = mqtt;
-        mqtt = null;
-        conn = "off";
-        fails = 0;
-        nextTry = 0;
-        bIdx = 0;
-        if (m != null) {
-            ex.execute(new Runnable() { public void run() { m.close(); } });
-        }
+        closeAllL();
+        resetBackoffL();
         changed();
-        ex.execute(new Runnable() { public void run() { maybeConnect(); } });
+        ex.execute(new Runnable() { public void run() { maintainConns(); } });
+    }
+
+    /** Offline backup: encrypted location texts for a circle (to the numbers given). */
+    synchronized void setSms(String link, boolean on, JSONArray nums) {
+        Link L = find(link);
+        if (L == null) return;
+        L.smsOn = on;
+        L.sms.clear();
+        if (nums != null) {
+            for (int i = 0; i < nums.length() && L.sms.size() < 5; i++) {
+                StringBuilder sb = new StringBuilder();
+                String raw = nums.optString(i, "");
+                for (int k = 0; k < raw.length(); k++) {
+                    char ch = raw.charAt(k);
+                    if ((ch >= '0' && ch <= '9') || (ch == '+' && sb.length() == 0)) sb.append(ch);
+                    else if (ch >= '\u06f0' && ch <= '\u06f9') sb.append((char) ('0' + (ch - '\u06f0')));
+                }
+                if (sb.length() >= 5) L.sms.add(sb.toString());
+            }
+        }
+        saveL();
+        syncService();
+        changed();
     }
 
     synchronized void permChanged() {
@@ -480,7 +528,6 @@ final class Core {
             byte[] master = Crypto.deriveMaster(code);
             String rid = Crypto.roomId(master);
             byte[] key = Crypto.encKey(master);
-            Mqtt m;
             synchronized (this) {
                 Link dup = find(rid);
                 if (dup != null) {
@@ -500,10 +547,9 @@ final class Core {
                 L.created = System.currentTimeMillis();
                 links.add(L);
                 saveL();
-                m = mqtt;
             }
             syncService();
-            if (m != null) {
+            for (Mqtt m : live()) {
                 try {
                     m.subscribe(TOPIC + rid + "/s/+");
                     m.subscribe(TOPIC + rid + "/e/+");
@@ -659,36 +705,28 @@ final class Core {
     /** Sends a quick message (0 ping, 1 on my way, 2 arrived, 3 wait, 4 help, 5 SOS) or a command (6 ring, 7 locate now). */
     String sendEvent(String linkId, int ty, String to) {
         final Link L;
-        final Mqtt m;
-        synchronized (this) {
-            L = find(linkId);
-            m = mqtt;
-        }
+        synchronized (this) { L = find(linkId); }
         if (L == null) return "{\"ok\":false,\"err\":\"nolink\"}";
-        if (m == null) return "{\"ok\":false,\"err\":\"offline\"}";
-        publishEventAsync(m, L, ty, to, null);
+        if (!anyLive()) return "{\"ok\":false,\"err\":\"offline\"}";
+        publishEventAsync(L, ty, to, null);
         return "{\"ok\":true}";
     }
 
     /** Shares a meeting point with everybody in a circle. */
     String sendMeet(String linkId, double lat, double lon, String label) {
         final Link L;
-        final Mqtt m;
-        synchronized (this) {
-            L = find(linkId);
-            m = mqtt;
-        }
+        synchronized (this) { L = find(linkId); }
         if (L == null) return "{\"ok\":false,\"err\":\"nolink\"}";
-        if (m == null) return "{\"ok\":false,\"err\":\"offline\"}";
+        if (!anyLive()) return "{\"ok\":false,\"err\":\"offline\"}";
         JSONObject extra = new JSONObject();
         put(extra, "pa", lat);
         put(extra, "po", lon);
         put(extra, "lb", clean(label, 30));
-        publishEventAsync(m, L, 8, "", extra);
+        publishEventAsync(L, 8, "", extra);
         return "{\"ok\":true}";
     }
 
-    private void publishEventAsync(final Mqtt m, final Link L, final int ty, final String to, final JSONObject extra) {
+    private void publishEventAsync(final Link L, final int ty, final String to, final JSONObject extra) {
         ex.execute(new Runnable() {
             public void run() {
                 try {
@@ -713,10 +751,8 @@ final class Core {
                         put(j, "po", extra.opt("po"));
                         put(j, "lb", extra.opt("lb"));
                     }
-                    m.publish(TOPIC + L.id + "/e/" + id, Crypto.encrypt(L.key, j.toString().getBytes(UTF8)), true);
-                } catch (Exception e) {
-                    dropConn(m, "event");
-                }
+                    pubAll(TOPIC + L.id + "/e/" + id, Crypto.encrypt(L.key, j.toString().getBytes(UTF8)), true);
+                } catch (Exception ignored) { }
             }
         });
     }
@@ -925,13 +961,36 @@ final class Core {
             put(o, "loc", lo);
         }
         JSONObject cn = new JSONObject();
-        put(cn, "s", conn);
-        put(cn, "broker", brokerLabel);
+        String cs = "off", bl = "";
+        int liveN = 0;
+        JSONArray ca = new JSONArray();
+        for (Conn c : conns) {
+            if ("on".equals(c.state)) {
+                liveN++;
+                if (bl.length() == 0) bl = c.label;
+            } else if ("connecting".equals(c.state)) {
+                cs = "connecting";
+            }
+            JSONObject co = new JSONObject();
+            put(co, "u", c.label);
+            put(co, "s", c.state);
+            put(co, "f", c.fails);
+            put(co, "ms", c.ms);
+            ca.put(co);
+        }
+        if (liveN > 0) cs = "on";
+        put(cn, "s", cs);
+        put(cn, "broker", bl);
+        put(cn, "n", liveN);
+        put(cn, "list", ca);
         put(o, "conn", cn);
+        put(o, "net", hasNet);
         JSONObject pm = new JSONObject();
         put(pm, "loc", hasLocPerm());
         put(pm, "bg", hasBgLocPerm());
         put(pm, "notif", hasNotifPerm());
+        put(pm, "sms", ctx.checkSelfPermission(Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED);
+        put(pm, "rsms", ctx.checkSelfPermission(Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED);
         put(pm, "gps", gpsEnabled());
         put(o, "perm", pm);
         put(o, "svc", svcRunning);
@@ -954,6 +1013,7 @@ final class Core {
             running = true;
             startLocationL();
             registerSys();
+            registerNet();
             ticker = ex.scheduleWithFixedDelay(new Runnable() {
                 public void run() { tick(); }
             }, 1, 3, TimeUnit.SECONDS);
@@ -964,12 +1024,8 @@ final class Core {
             unregisterSys();
             if (ticker != null) ticker.cancel(false);
             saveL();
-            final Mqtt m = mqtt;
-            mqtt = null;
-            conn = "off";
-            if (m != null) {
-                ex.execute(new Runnable() { public void run() { m.close(); } });
-            }
+            closeAllL();
+            unregisterNet();
         } else if (running) {
             if (!locationSig().equals(locSig)) startLocationL();
         }
@@ -1011,7 +1067,11 @@ final class Core {
                 synchronized (Core.this) {
                     for (Link L : links) if (active(L, now)) list.add(L);
                 }
-                if (!list.isEmpty()) publishLinks(list, reason);
+                if (list.isEmpty()) return;
+                publishLinks(list, reason);
+                for (Link L : list) {
+                    if (L.smsOn && !L.sms.isEmpty()) sendSmsFor(L, reason);
+                }
             }
         });
     }
@@ -1020,10 +1080,20 @@ final class Core {
         try {
             long now = System.currentTimeMillis();
             List<Link> expired = new ArrayList<Link>();
-            boolean sendSos = false, changedFlag = false;
-            boolean stopRingNow = false;
+            List<Link> smsJobs = new ArrayList<Link>();
+            boolean sendSos = false, changedFlag = false, stopRingNow = false;
             synchronized (this) {
                 if (!running) return;
+                if (!hasNet) {
+                    if (noNetSince == 0) noNetSince = now;
+                } else {
+                    noNetSince = 0;
+                }
+                if (!anyLive() && !links.isEmpty()) {
+                    if (noRelaySince == 0) noRelaySince = now;
+                } else {
+                    noRelaySince = 0;
+                }
                 for (Link L : links) {
                     if (L.share && L.until != 0 && now >= L.until) {
                         L.share = false;
@@ -1037,6 +1107,14 @@ final class Core {
                             m.lost = true;
                             alertLostL(L, m);
                             changedFlag = true;
+                        }
+                    }
+                    if (L.smsOn && !L.sms.isEmpty() && active(L, now)) {
+                        long iv = (noNetSince != 0 && now - noNetSince > 120000L) ? 600000L
+                                : ((noRelaySince != 0 && now - noRelaySince > 1800000L) ? 1800000L : 0L);
+                        if (iv > 0 && now - L.lastSms >= iv) {
+                            L.lastSms = now;
+                            smsJobs.add(L);
                         }
                     }
                 }
@@ -1066,13 +1144,14 @@ final class Core {
                         changedFlag = true;
                     }
                 }
-                if (sosPending && mqtt != null && fix != null) {
+                if (sosPending && anyLive() && fix != null) {
                     sendSos = true;
                     sosPending = false;
                 }
             }
             if (stopRingNow) stopRing();
             for (Link L : expired) publishStop(L, false);
+            for (Link L : smsJobs) sendSmsFor(L, 0);
             if (sendSos) sendSosAll();
             if (!expired.isEmpty() || changedFlag) {
                 syncService();
@@ -1085,13 +1164,8 @@ final class Core {
 
     private void sendSosAll() {
         List<Link> list = new ArrayList<Link>();
-        Mqtt m;
-        synchronized (this) {
-            m = mqtt;
-            list.addAll(links);
-        }
-        if (m == null) return;
-        for (Link L : list) publishEventAsync(m, L, 5, "", null);
+        synchronized (this) { list.addAll(links); }
+        for (Link L : list) publishEventAsync(L, 5, "", null);
     }
 
     // ------------------------------------------------------------------ location
@@ -1198,60 +1272,127 @@ final class Core {
 
     // ------------------------------------------------------------------ relay connection
 
+    // ------------------------------------------------------------------ relay connections (several relays at the same time)
+    //
+    // Two phones only see each other when they share at least ONE relay. So every phone keeps up to WANT_CONN relays
+    // connected at once and publishes every message to all of them.
+
     private List<String> brokerList() {
         List<String> l = new ArrayList<String>();
         if (custom.length() > 0) l.add(custom);
-        for (String b : BROKERS) l.add(b);
+        String good = sp.getString("good", "");
+        if (good.length() > 0) {
+            for (String g : good.split("\n")) if (g.length() > 0 && !l.contains(g)) l.add(g);
+        }
+        for (String b : BROKERS) if (!l.contains(b)) l.add(b);
         return l;
     }
 
+    private static String labelOf(String uri) {
+        String r = uri.contains("://") ? uri.substring(uri.indexOf("://") + 3) : uri;
+        int s = r.indexOf('/');
+        if (s >= 0) r = r.substring(0, s);
+        String sch = uri.contains("://") ? uri.substring(0, uri.indexOf("://")) : "tcp";
+        return r + " · " + sch;
+    }
+
     private long backoff(int f) {
-        return Math.min(60000L, 1500L << Math.min(f, 5));
+        return Math.min(30000L, 1500L << Math.min(f, 4));
     }
 
-    private void maybeConnect() {
-        synchronized (this) {
-            if (!running || links.isEmpty() || mqtt != null || connecting) return;
-            if (System.currentTimeMillis() < nextTry) return;
-            connecting = true;
-            conn = "connecting";
+    private void ensureConnsL() {
+        final List<String> want = brokerList();
+        for (int i = conns.size() - 1; i >= 0; i--) {
+            Conn c = conns.get(i);
+            if (!want.contains(c.uri)) {
+                closeConnL(c);
+                conns.remove(i);
+            }
         }
-        changed();
-        Thread t = new Thread(new Runnable() { public void run() { connectTask(); } }, "hamsu-connect");
-        t.setDaemon(true);
-        t.start();
+        for (String u : want) {
+            boolean has = false;
+            for (Conn c : conns) if (c.uri.equals(u)) { has = true; break; }
+            if (!has) {
+                Conn c = new Conn();
+                c.uri = u;
+                c.label = labelOf(u);
+                conns.add(c);
+            }
+        }
+        java.util.Collections.sort(conns, new java.util.Comparator<Conn>() {
+            public int compare(Conn a, Conn b) { return want.indexOf(a.uri) - want.indexOf(b.uri); }
+        });
     }
 
-    private void connectTask() {
-        String uri;
+    private void closeConnL(Conn c) {
+        final Mqtt m = c.m;
+        c.m = null;
+        c.state = "off";
+        if (m != null) ex.execute(new Runnable() { public void run() { m.close(); } });
+    }
+
+    private void closeAllL() {
+        for (Conn c : conns) closeConnL(c);
+    }
+
+    private void maybeConnect() { maintainConns(); }
+
+    private void maintainConns() {
+        List<Conn> start = new ArrayList<Conn>();
         synchronized (this) {
-            List<String> list = brokerList();
-            bIdx = bIdx % list.size();
-            uri = list.get(bIdx);
+            if (!running || links.isEmpty()) return;
+            ensureConnsL();
+            long now = System.currentTimeMillis();
+            int active = 0;
+            for (Conn c : conns) if ("on".equals(c.state) || "connecting".equals(c.state)) active++;
+            for (Conn c : conns) {
+                if (active >= WANT_CONN) break;
+                if ("off".equals(c.state) && now >= c.nextTry) {
+                    c.state = "connecting";
+                    start.add(c);
+                    active++;
+                }
+            }
         }
+        for (Conn c : start) {
+            final Conn cc = c;
+            Thread t = new Thread(new Runnable() { public void run() { attempt(cc); } }, "hamsu-connect");
+            t.setDaemon(true);
+            t.start();
+        }
+        if (!start.isEmpty()) changed();
+    }
+
+    private void attempt(final Conn c) {
         Mqtt m = null;
-        String label = uri;
+        long t0 = System.currentTimeMillis();
         try {
-            boolean tls;
-            String rest = uri;
+            String uri = c.uri;
+            boolean tls, ws = false;
+            String rest = uri, path = null;
             if (uri.contains("://")) {
-                tls = uri.startsWith("ssl") || uri.startsWith("tls") || uri.startsWith("mqtts");
+                String sch = uri.substring(0, uri.indexOf("://")).toLowerCase(Locale.US);
+                tls = sch.equals("ssl") || sch.equals("tls") || sch.equals("mqtts") || sch.equals("wss");
+                ws = sch.equals("ws") || sch.equals("wss");
                 rest = uri.substring(uri.indexOf("://") + 3);
             } else {
                 tls = uri.endsWith(":8883");
             }
             int slash = rest.indexOf('/');
-            if (slash >= 0) rest = rest.substring(0, slash);
+            if (slash >= 0) {
+                path = rest.substring(slash);
+                rest = rest.substring(0, slash);
+            }
+            if (ws && (path == null || path.length() == 0)) path = "/";
             String host = rest;
-            int port = tls ? 8883 : 1883;
+            int port = tls ? (ws ? 443 : 8883) : (ws ? 80 : 1883);
             int colon = rest.lastIndexOf(':');
             if (colon > 0) {
                 host = rest.substring(0, colon);
                 port = Integer.parseInt(rest.substring(colon + 1));
             }
-            label = host;
             final Mqtt[] ref = new Mqtt[1];
-            m = new Mqtt(host, port, tls, new Mqtt.Listener() {
+            m = new Mqtt(host, port, tls, ws ? path : null, new Mqtt.Listener() {
                 public void onMessage(final String topic, final byte[] payload) {
                     ex.execute(new Runnable() { public void run() { handleMsg(topic, payload); } });
                 }
@@ -1260,33 +1401,31 @@ final class Core {
                 }
             });
             ref[0] = m;
-            m.connect("hm-" + Crypto.randomHex(6), 60, 7000);
+            m.connect("hm-" + Crypto.randomHex(6), 60, 6000);
             m.start();
-        } catch (Throwable t) {
+        } catch (Throwable th) {
             if (m != null) m.close();
             synchronized (this) {
-                connecting = false;
-                mqtt = null;
-                conn = "off";
-                fails++;
-                bIdx++;
-                nextTry = System.currentTimeMillis() + backoff(fails);
+                c.m = null;
+                c.state = "off";
+                c.fails++;
+                c.nextTry = System.currentTimeMillis() + backoff(c.fails);
             }
             changed();
+            ex.execute(new Runnable() { public void run() { maintainConns(); } });
             return;
         }
         boolean keep;
         synchronized (this) {
-            connecting = false;
-            keep = running && !links.isEmpty();
+            keep = running && !links.isEmpty() && conns.contains(c);
             if (keep) {
-                mqtt = m;
-                conn = "on";
-                brokerLabel = label;
-                fails = 0;
-                sp.edit().putInt("bIdx", bIdx).apply();
+                c.m = m;
+                c.state = "on";
+                c.fails = 0;
+                c.ms = System.currentTimeMillis() - t0;
+                rememberGoodL(c.uri);
             } else {
-                conn = "off";
+                c.state = "off";
             }
         }
         if (!keep) {
@@ -1297,6 +1436,47 @@ final class Core {
         changed();
         subscribeAll(m);
         publishDue(true);
+    }
+
+    private void rememberGoodL(String uri) {
+        List<String> g = new ArrayList<String>();
+        g.add(uri);
+        String old = sp.getString("good", "");
+        if (old.length() > 0) {
+            for (String x : old.split("\n")) if (x.length() > 0 && !g.contains(x) && g.size() < 3) g.add(x);
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String x : g) sb.append(x).append('\n');
+        sp.edit().putString("good", sb.toString().trim()).apply();
+    }
+
+    private List<Mqtt> live() {
+        List<Mqtt> r = new ArrayList<Mqtt>();
+        synchronized (this) {
+            for (Conn c : conns) if (c.m != null && "on".equals(c.state)) r.add(c.m);
+        }
+        return r;
+    }
+
+    private boolean anyLive() {
+        synchronized (this) {
+            for (Conn c : conns) if (c.m != null && "on".equals(c.state)) return true;
+        }
+        return false;
+    }
+
+    /** Publishes to every connected relay; a relay that fails is dropped and retried later. */
+    private boolean pubAll(String topic, byte[] payload, boolean retain) {
+        boolean any = false;
+        for (Mqtt m : live()) {
+            try {
+                m.publish(topic, payload, retain);
+                any = true;
+            } catch (Exception e) {
+                dropConn(m, "publish");
+            }
+        }
+        return any;
     }
 
     private void subscribeAll(Mqtt m) {
@@ -1320,14 +1500,158 @@ final class Core {
     }
 
     private void onMqttClosed(Mqtt m, String why) {
+        boolean found = false;
         synchronized (this) {
-            if (mqtt == m) {
-                mqtt = null;
-                conn = "off";
-                nextTry = System.currentTimeMillis() + 1500;
+            for (Conn c : conns) {
+                if (m != null && c.m == m) {
+                    c.m = null;
+                    c.state = "off";
+                    c.fails++;
+                    c.nextTry = System.currentTimeMillis() + 1500;
+                    found = true;
+                }
             }
         }
-        changed();
+        if (found) {
+            changed();
+            ex.execute(new Runnable() { public void run() { maintainConns(); } });
+        }
+    }
+
+    private void resetBackoffL() {
+        for (Conn c : conns) {
+            c.fails = 0;
+            c.nextTry = 0;
+        }
+    }
+
+    // ---- connectivity: reconnect immediately when the network comes back
+
+    private boolean checkNet() {
+        try {
+            if (cm == null) cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            Network n = cm.getActiveNetwork();
+            if (n == null) return false;
+            NetworkCapabilities nc = cm.getNetworkCapabilities(n);
+            return nc != null && nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    private void registerNet() {
+        if (netCb != null) return;
+        try {
+            cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            netCb = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network n) {
+                    synchronized (Core.this) {
+                        hasNet = true;
+                        resetBackoffL();
+                    }
+                    ex.execute(new Runnable() { public void run() { maintainConns(); } });
+                    changed();
+                }
+
+                @Override
+                public void onLost(Network n) {
+                    synchronized (Core.this) { hasNet = checkNet(); }
+                    changed();
+                }
+            };
+            cm.registerDefaultNetworkCallback(netCb);
+            hasNet = checkNet();
+        } catch (Throwable t) {
+            netCb = null;
+        }
+    }
+
+    private void unregisterNet() {
+        if (netCb == null) return;
+        try { cm.unregisterNetworkCallback(netCb); } catch (Throwable ignored) { }
+        netCb = null;
+    }
+
+    // ---- offline backup: encrypted location texts (SMS) for phones without internet
+
+    private boolean hasPerm(String p) {
+        return ctx.checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    @SuppressWarnings("deprecation")
+    private void sendSmsFor(Link L, int reason) {
+        Location f;
+        String id;
+        List<String> nums;
+        synchronized (this) {
+            f = fix;
+            id = myId;
+            nums = new ArrayList<String>(L.sms);
+            long day = System.currentTimeMillis() / 86400000L;
+            if (L.smsDayStart != day) {
+                L.smsDayStart = day;
+                L.smsDay = 0;
+            }
+            if (L.smsDay >= 30) return;
+            L.smsDay++;
+        }
+        if (f == null || nums.isEmpty() || !hasPerm(Manifest.permission.SEND_SMS)) return;
+        try {
+            byte[] pk = Crypto.packLoc(id, f.getLatitude(), f.getLongitude(), f.hasAccuracy() ? Math.round(f.getAccuracy()) : 0, f.getTime(), battery(), reason);
+            String text = "HM1:" + L.id.substring(0, 8) + ":" + Crypto.b64url(Crypto.encrypt(L.key, pk));
+            SmsManager sm = SmsManager.getDefault();
+            for (String n : nums) {
+                try { sm.sendTextMessage(n, null, text, null, null); } catch (Throwable ignored) { }
+            }
+        } catch (Throwable ignored) { }
+    }
+
+    /** Called by the SMS receiver: a text produced by sendSmsFor() on another phone of one of our circles. */
+    void onSms(String body, String from) {
+        try {
+            int i = body.indexOf("HM1:");
+            if (i < 0) return;
+            String[] p = body.substring(i).split(":", 3);
+            if (p.length < 3) return;
+            String rid8 = p[1].trim();
+            StringBuilder b64 = new StringBuilder();
+            for (int k = 0; k < p[2].length(); k++) {
+                char ch = p[2].charAt(k);
+                if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_') b64.append(ch);
+                else break;
+            }
+            Link L = null;
+            synchronized (this) {
+                for (Link x : links) if (x.id.startsWith(rid8)) { L = x; break; }
+            }
+            if (L == null) return;
+            byte[] plain = Crypto.decrypt(L.key, Crypto.unb64url(b64.toString()));
+            String[] idOut = new String[1];
+            double[] r = Crypto.unpackLoc(plain, idOut);
+            String me;
+            synchronized (this) { me = myId; }
+            if (r == null || idOut[0].equals(me)) return;
+            Member old;
+            synchronized (this) { old = L.mem.get(idOut[0]); }
+            JSONObject j = new JSONObject();
+            put(j, "n", old != null ? old.name : "?");
+            put(j, "a", r[0]);
+            put(j, "o", r[1]);
+            put(j, "c", r[2]);
+            put(j, "t", (long) r[3]);
+            put(j, "s", (long) r[3]);
+            put(j, "b", (int) r[4]);
+            put(j, "r", (int) r[5]);
+            applyState(L, idOut[0], j);
+            String nm;
+            synchronized (this) {
+                Member m = L.mem.get(idOut[0]);
+                nm = m == null ? "?" : displayName(L, m);
+                saveL();
+            }
+            notifyAlert((L.id + idOut[0] + "sms").hashCode(), str("sms").replace("{name}", nm), str("smsText"), true);
+        } catch (Throwable ignored) { }
     }
 
     // ------------------------------------------------------------------ messages
@@ -1369,7 +1693,7 @@ final class Core {
             if (find(L.id) == null) return;
             Member m = memberL(L, sender);
             long s = j.optLong("s", 0);
-            if (s != 0 && s < m.sentTs) return;
+            if (s != 0 && s <= m.sentTs) return;       // duplicate (the same message arrives through several relays) or older
             m.sentTs = s;
             m.name = clean(j.optString("n", m.name), 24);
             m.emoji = clean(j.optString("m", ""), 8);
@@ -1383,11 +1707,11 @@ final class Core {
                     m.lat = j.optDouble("a", m.lat);
                     m.lon = j.optDouble("o", m.lon);
                     m.has = true;
+                    m.acc = j.optDouble("c", 0);
+                    m.fixTs = j.optLong("t", s);
+                    m.speed = j.optDouble("v", -1);
                 }
-                m.acc = j.optDouble("c", 0);
-                m.fixTs = j.optLong("t", s);
-                m.battery = j.optInt("b", -1);
-                m.speed = j.optDouble("v", -1);
+                m.battery = j.optInt("b", m.battery);
                 m.reason = rs;
                 addTrailL(m, s);
             }
@@ -1630,13 +1954,12 @@ final class Core {
         List<Link> due = new ArrayList<Link>();
         long now = System.currentTimeMillis();
         synchronized (this) {
-            if (mqtt == null || fix == null) return;
             long iv = pubInterval();
             for (Link L : links) {
                 if (active(L, now) && (force || now - L.lastPub >= iv)) due.add(L);
             }
         }
-        if (!due.isEmpty()) publishLinks(due, 0);
+        if (!due.isEmpty() && anyLive()) publishLinks(due, 0);
     }
 
     private int battery() {
@@ -1651,18 +1974,16 @@ final class Core {
         }
     }
 
+    /** Presence is announced even without a GPS fix (then without coordinates), so that phones always "see" each other. */
     private void publishLinks(List<Link> list, int reason) {
-        Mqtt m;
         Location f;
         String id, nm, em;
         synchronized (this) {
-            m = mqtt;
             f = fix;
             id = myId;
             nm = myName;
             em = myEmoji;
         }
-        if (m == null || f == null) return;
         int bat = battery();
         long now = System.currentTimeMillis();
         for (Link L : list) {
@@ -1671,18 +1992,19 @@ final class Core {
                 put(j, "i", id);
                 put(j, "n", nm);
                 put(j, "m", em);
-                put(j, "a", Math.round(f.getLatitude() * 1e6) / 1e6);
-                put(j, "o", Math.round(f.getLongitude() * 1e6) / 1e6);
-                put(j, "c", f.hasAccuracy() ? Math.round(f.getAccuracy()) : 0);
-                put(j, "t", f.getTime());
+                if (f != null) {
+                    put(j, "a", Math.round(f.getLatitude() * 1e6) / 1e6);
+                    put(j, "o", Math.round(f.getLongitude() * 1e6) / 1e6);
+                    put(j, "c", f.hasAccuracy() ? Math.round(f.getAccuracy()) : 0);
+                    put(j, "t", f.getTime());
+                    put(j, "v", f.hasSpeed() ? Math.round(f.getSpeed() * 10) / 10.0 : -1);
+                }
                 put(j, "s", now);
                 put(j, "b", bat);
-                put(j, "v", f.hasSpeed() ? Math.round(f.getSpeed() * 10) / 10.0 : -1);
                 if (reason > 0) put(j, "r", reason);
-                m.publish(TOPIC + L.id + "/s/" + id, Crypto.encrypt(L.key, j.toString().getBytes(UTF8)), true);
+                pubAll(TOPIC + L.id + "/s/" + id, Crypto.encrypt(L.key, j.toString().getBytes(UTF8)), true);
                 synchronized (this) { L.lastPub = now; }
             } catch (Exception e) {
-                dropConn(m, "publish");
                 return;
             }
         }
@@ -1700,9 +2022,6 @@ final class Core {
     }
 
     private void publishStopAs(Link L, boolean clear, String id, String nm, String em) {
-        Mqtt m;
-        synchronized (this) { m = mqtt; }
-        if (m == null) return;
         try {
             JSONObject j = new JSONObject();
             put(j, "i", id);
@@ -1710,18 +2029,18 @@ final class Core {
             put(j, "m", em);
             put(j, "x", 1);
             put(j, "s", System.currentTimeMillis());
-            m.publish(TOPIC + L.id + "/s/" + id, Crypto.encrypt(L.key, j.toString().getBytes(UTF8)), true);
+            pubAll(TOPIC + L.id + "/s/" + id, Crypto.encrypt(L.key, j.toString().getBytes(UTF8)), true);
             if (clear) {
-                m.publish(TOPIC + L.id + "/s/" + id, new byte[0], true);
-                m.publish(TOPIC + L.id + "/e/" + id, new byte[0], true);
-                try {
-                    m.unsubscribe(TOPIC + L.id + "/s/+");
-                    m.unsubscribe(TOPIC + L.id + "/e/+");
-                } catch (Exception ignored) { }
+                pubAll(TOPIC + L.id + "/s/" + id, new byte[0], true);
+                pubAll(TOPIC + L.id + "/e/" + id, new byte[0], true);
+                for (Mqtt m : live()) {
+                    try {
+                        m.unsubscribe(TOPIC + L.id + "/s/+");
+                        m.unsubscribe(TOPIC + L.id + "/e/+");
+                    } catch (Exception ignored) { }
+                }
             }
-        } catch (Exception e) {
-            dropConn(m, "stop");
-        }
+        } catch (Exception ignored) { }
     }
 
     // ------------------------------------------------------------------ events to the UI
@@ -1779,6 +2098,8 @@ final class Core {
             case "ringStop": return "توقف";
             case "meet": return "{name} یک نقطه‌ی قرار گذاشت";
             case "meetText": return "{p}";
+            case "sms": return "موقعیت {name} با پیامک رسید";
+            case "smsText": return "همسو را باز کنید و دنبالش کنید";
             case "safetyWarn": return "تایمر ایمنی رو به پایان است";
             case "safetyWarnText": return "برای اعلام سلامتی، برنامه را باز کنید";
             case "safetySos": return "هشدار اضطراری ارسال شد";

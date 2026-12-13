@@ -9,6 +9,7 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.Charset;
+import java.security.SecureRandom;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLPeerUnverifiedException;
 import javax.net.ssl.SSLSocket;
@@ -31,6 +32,8 @@ final class Mqtt {
     private final int port;
     private final boolean tls;
     private final Listener listener;
+    private final String wsPath;          // null = plain MQTT over TCP, otherwise MQTT over WebSocket
+    private static final SecureRandom RNG = new SecureRandom();
 
     private Socket sock;
     private InputStream in;
@@ -42,9 +45,14 @@ final class Mqtt {
     private int pid = 1;
 
     Mqtt(String host, int port, boolean tls, Listener listener) {
+        this(host, port, tls, null, listener);
+    }
+
+    Mqtt(String host, int port, boolean tls, String wsPath, Listener listener) {
         this.host = host;
         this.port = port;
         this.tls = tls;
+        this.wsPath = wsPath;
         this.listener = listener;
     }
 
@@ -68,6 +76,11 @@ final class Mqtt {
             sock = s;
             in = s.getInputStream();
             out = s.getOutputStream();
+            if (wsPath != null) {
+                wsHandshake(in, out);
+                in = new WsIn(in, out, wlock);
+                out = new WsOut(out);
+            }
 
             ByteArrayOutputStream b = new ByteArrayOutputStream();
             writeStr(b, "MQTT");
@@ -272,5 +285,141 @@ final class Mqtt {
         System.arraycopy(b, off, pl, 0, pl.length);
         if (qos == 1) sendPacket(0x40, new byte[]{(byte) ((id >> 8) & 0xFF), (byte) (id & 0xFF)});
         listener.onMessage(topic, pl);
+    }
+
+    // ---------------------------------------------------------------- WebSocket framing (RFC 6455, client side)
+
+    private void wsHandshake(InputStream rin, OutputStream rout) throws IOException {
+        byte[] k = new byte[16];
+        RNG.nextBytes(k);
+        String req = "GET " + wsPath + " HTTP/1.1\r\nHost: " + host + ":" + port + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                + "Sec-WebSocket-Key: " + Crypto.b64(k) + "\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: mqtt\r\n\r\n";
+        rout.write(req.getBytes(UTF8));
+        rout.flush();
+        StringBuilder sb = new StringBuilder();
+        while (sb.length() < 8192) {
+            int c = rin.read();
+            if (c < 0) throw new EOFException("ws closed");
+            sb.append((char) c);
+            int n = sb.length();
+            if (n >= 4 && sb.charAt(n - 1) == '\n' && sb.charAt(n - 2) == '\r' && sb.charAt(n - 3) == '\n' && sb.charAt(n - 4) == '\r') break;
+        }
+        String head = sb.toString();
+        if (!head.startsWith("HTTP/1.1 101") && !head.startsWith("HTTP/1.0 101")) {
+            int e = head.indexOf('\r');
+            throw new IOException("ws " + (e > 0 ? head.substring(0, e) : "refused"));
+        }
+    }
+
+    static byte[] wsFrame(int opcode, byte[] d, int off, int len) {
+        int hl = len < 126 ? 2 : (len < 65536 ? 4 : 10);
+        byte[] f = new byte[hl + 4 + len];
+        f[0] = (byte) (0x80 | opcode);
+        if (len < 126) {
+            f[1] = (byte) (0x80 | len);
+        } else if (len < 65536) {
+            f[1] = (byte) (0x80 | 126);
+            f[2] = (byte) (len >> 8);
+            f[3] = (byte) len;
+        } else {
+            f[1] = (byte) (0x80 | 127);
+            f[6] = (byte) (len >> 24);
+            f[7] = (byte) (len >> 16);
+            f[8] = (byte) (len >> 8);
+            f[9] = (byte) len;
+        }
+        byte[] mk = new byte[4];
+        RNG.nextBytes(mk);
+        System.arraycopy(mk, 0, f, hl, 4);
+        for (int i = 0; i < len; i++) f[hl + 4 + i] = (byte) (d[off + i] ^ mk[i & 3]);
+        return f;
+    }
+
+    private static final class WsOut extends OutputStream {
+        private final OutputStream raw;
+
+        WsOut(OutputStream raw) { this.raw = raw; }
+
+        @Override public void write(int b) throws IOException { write(new byte[]{(byte) b}, 0, 1); }
+
+        @Override public void write(byte[] b, int off, int len) throws IOException { raw.write(wsFrame(2, b, off, len)); }
+
+        @Override public void flush() throws IOException { raw.flush(); }
+
+        @Override public void close() throws IOException { raw.close(); }
+    }
+
+    private static final class WsIn extends InputStream {
+        private final InputStream raw;
+        private final OutputStream rawOut;
+        private final Object lock;
+        private int remain;
+
+        WsIn(InputStream raw, OutputStream rawOut, Object lock) {
+            this.raw = raw;
+            this.rawOut = rawOut;
+            this.lock = lock;
+        }
+
+        @Override public int read() throws IOException {
+            byte[] b = new byte[1];
+            int n = read(b, 0, 1);
+            return n < 0 ? -1 : (b[0] & 0xFF);
+        }
+
+        @Override public int read(byte[] buf, int off, int len) throws IOException {
+            if (len == 0) return 0;
+            while (remain == 0) {
+                if (!nextFrame()) return -1;
+            }
+            int n = raw.read(buf, off, Math.min(len, remain));
+            if (n < 0) throw new EOFException("eof");
+            remain -= n;
+            return n;
+        }
+
+        private int rb() throws IOException {
+            long end = System.currentTimeMillis() + 30000;
+            while (true) {
+                try {
+                    int b = raw.read();
+                    if (b < 0) throw new EOFException("eof");
+                    return b;
+                } catch (SocketTimeoutException e) {
+                    if (System.currentTimeMillis() > end) throw e;
+                }
+            }
+        }
+
+        /** @return false when the connection was closed by the server */
+        private boolean nextFrame() throws IOException {
+            int b0 = raw.read();                 // may time out here: nothing consumed yet, the caller simply retries
+            if (b0 < 0) return false;
+            int op = b0 & 0x0F;
+            int b1 = rb();
+            long len = b1 & 0x7F;
+            if (len == 126) {
+                len = (rb() << 8) | rb();
+            } else if (len == 127) {
+                len = 0;
+                for (int i = 0; i < 8; i++) len = (len << 8) | rb();
+            }
+            if ((b1 & 0x80) != 0) for (int i = 0; i < 4; i++) rb();      // servers must not mask; skip the key if they do
+            if (len > 8 * 1024 * 1024) throw new IOException("frame too big");
+            if (op == 0x8) return false;
+            if (op == 0x9 || op == 0xA) {
+                byte[] p = new byte[(int) len];
+                for (int i = 0; i < p.length; i++) p[i] = (byte) rb();
+                if (op == 0x9) {
+                    synchronized (lock) {
+                        rawOut.write(wsFrame(0xA, p, 0, p.length));
+                        rawOut.flush();
+                    }
+                }
+                return true;
+            }
+            remain = (int) len;
+            return true;
+        }
     }
 }

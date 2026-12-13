@@ -6,6 +6,8 @@ import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import java.util.Arrays;
 
@@ -35,6 +37,20 @@ final class HeadingProvider implements SensorEventListener {
     private boolean init;
     private double sinS, cosS;
 
+    private final Handler wd = new Handler(Looper.getMainLooper());
+    private long lastRv, rateAt;
+    private int emitCount, rate;
+    private boolean haveRv, fallback, running;
+    private String src = "none";
+    private final Runnable watch = new Runnable() {
+        public void run() {
+            if (!running) return;
+            // some phones register the rotation-vector sensor but never deliver events: switch to accelerometer + magnetometer
+            if (haveRv && !fallback && SystemClock.elapsedRealtime() - lastRv > 1500) enableFallback();
+            wd.postDelayed(this, 2000);
+        }
+    };
+
     HeadingProvider(Context c, Core core, Callback cb) {
         this.sm = (SensorManager) c.getSystemService(Context.SENSOR_SERVICE);
         this.core = core;
@@ -45,29 +61,60 @@ final class HeadingProvider implements SensorEventListener {
     boolean start() {
         stop();
         if (sm == null) return false;
+        running = true;
+        fallback = false;
+        haveRv = false;
+        lastRv = SystemClock.elapsedRealtime();
         Sensor rot = sm.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR);
-        if (rot != null) {
-            return sm.registerListener(this, rot, SensorManager.SENSOR_DELAY_GAME);
+        if (rot != null) haveRv = sm.registerListener(this, rot, SensorManager.SENSOR_DELAY_GAME);
+        if (haveRv) {
+            src = "rotation";
+            wd.postDelayed(watch, 2000);
+            return true;
         }
+        return enableFallback();
+    }
+
+    private boolean enableFallback() {
         Sensor acc = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
         Sensor mag = sm.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD);
-        if (acc == null || mag == null) return false;
+        if (acc == null || mag == null) return haveRv;
         sm.registerListener(this, acc, SensorManager.SENSOR_DELAY_GAME);
         sm.registerListener(this, mag, SensorManager.SENSOR_DELAY_GAME);
+        fallback = true;
+        src = "accmag";
+        if (!haveRv) wd.postDelayed(watch, 2000);
         return true;
     }
 
     void stop() {
+        running = false;
+        wd.removeCallbacksAndMessages(null);
         if (sm != null) sm.unregisterListener(this);
         init = false;
         grav = null;
         geo = null;
     }
 
+    /** Small JSON for the diagnostics screen. */
+    String diag() {
+        StringBuilder sb = new StringBuilder("{");
+        sb.append("\"src\":\"").append(src).append("\",\"hz\":").append(rate).append(",\"acc\":").append(accuracy);
+        if (sm != null) {
+            sb.append(",\"rv\":").append(sm.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR) != null);
+            sb.append(",\"mag\":").append(sm.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD) != null);
+            sb.append(",\"accel\":").append(sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) != null);
+            sb.append(",\"gyro\":").append(sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE) != null);
+        }
+        return sb.append("}").toString();
+    }
+
     @Override
     public void onSensorChanged(SensorEvent e) {
         switch (e.sensor.getType()) {
             case Sensor.TYPE_ROTATION_VECTOR: {
+                lastRv = SystemClock.elapsedRealtime();
+                if (fallback) { fallback = false; src = "rotation"; }
                 float[] v = e.values.length > 4 ? Arrays.copyOf(e.values, 4) : e.values;
                 SensorManager.getRotationMatrixFromVector(rm, v);
                 emit();
@@ -75,7 +122,8 @@ final class HeadingProvider implements SensorEventListener {
             }
             case Sensor.TYPE_ACCELEROMETER: {
                 grav = lowpass(grav, e.values);
-                if (geo != null && SensorManager.getRotationMatrix(rm, null, grav, geo)) emit();
+                boolean rvAlive = haveRv && SystemClock.elapsedRealtime() - lastRv < 1500;
+                if (!rvAlive && geo != null && SensorManager.getRotationMatrix(rm, null, grav, geo)) emit();
                 break;
             }
             case Sensor.TYPE_MAGNETIC_FIELD: {
@@ -119,6 +167,12 @@ final class HeadingProvider implements SensorEventListener {
         long now = SystemClock.elapsedRealtime();
         if (now - lastOut < 33) return;
         lastOut = now;
+        emitCount++;
+        if (now - rateAt >= 1000) {
+            rate = emitCount;
+            emitCount = 0;
+            rateAt = now;
+        }
         updateDeclination(now);
         double az;
         if (Math.abs(rm[8]) >= 0.55) {

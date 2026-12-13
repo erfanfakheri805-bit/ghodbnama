@@ -115,4 +115,71 @@ final class Crypto {
         RNG.nextBytes(b);
         return hex(b);
     }
+
+    // ---- Base64 (hand written so it works on every API level and in plain-Java tests)
+    private static final String B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    private static final String B64U = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+    /** Standard padded Base64 (needed for the WebSocket handshake key). */
+    static String b64(byte[] d) { return b64(d, false); }
+
+    /** URL-safe Base64 without padding (used inside SMS texts). */
+    static String b64url(byte[] d) { return b64(d, true); }
+
+    private static String b64(byte[] d, boolean url) {
+        String a = url ? B64U : B64;
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < d.length; i += 3) {
+            int b0 = d[i] & 255, b1 = i + 1 < d.length ? d[i + 1] & 255 : 0, b2 = i + 2 < d.length ? d[i + 2] & 255 : 0;
+            sb.append(a.charAt(b0 >> 2)).append(a.charAt(((b0 & 3) << 4) | (b1 >> 4)));
+            if (i + 1 < d.length) sb.append(a.charAt(((b1 & 15) << 2) | (b2 >> 6))); else if (!url) sb.append('=');
+            if (i + 2 < d.length) sb.append(a.charAt(b2 & 63)); else if (!url) sb.append('=');
+        }
+        return sb.toString();
+    }
+
+    static byte[] unb64url(String s) {
+        java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream();
+        int acc = 0, bits = 0;
+        for (int i = 0; i < s.length(); i++) {
+            int v = B64U.indexOf(s.charAt(i));
+            if (v < 0) continue;
+            acc = (acc << 6) | v;
+            bits += 6;
+            if (bits >= 8) {
+                bits -= 8;
+                o.write((acc >> bits) & 255);
+            }
+        }
+        return o.toByteArray();
+    }
+
+    /** 25-byte compact location record: version, member id (8 bytes), lat/lon in micro-degrees, accuracy, time, battery, reason. */
+    static byte[] packLoc(String idHex, double lat, double lon, int acc, long tsMs, int batt, int reason) {
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(25);
+        b.put((byte) 1);
+        b.put(fromHex(idHex));
+        b.putInt((int) Math.round(lat * 1e6));
+        b.putInt((int) Math.round(lon * 1e6));
+        b.putShort((short) Math.max(0, Math.min(65535, acc)));
+        b.putInt((int) (tsMs / 1000L));
+        b.put((byte) (batt < 0 ? 255 : Math.min(100, batt)));
+        b.put((byte) reason);
+        return b.array();
+    }
+
+    /** @return {lat, lon, acc, tsMs, battery, reason} or null; idOut[0] receives the member id (hex). */
+    static double[] unpackLoc(byte[] d, String[] idOut) {
+        if (d == null || d.length < 25 || d[0] != 1) return null;
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.wrap(d);
+        b.get();
+        byte[] id = new byte[8];
+        b.get(id);
+        idOut[0] = hex(id);
+        double lat = b.getInt() / 1e6, lon = b.getInt() / 1e6;
+        int acc = b.getShort() & 0xFFFF;
+        long ts = (b.getInt() & 0xFFFFFFFFL) * 1000L;
+        int bt = b.get() & 255, rs = b.get() & 255;
+        return new double[]{lat, lon, acc, ts, bt == 255 ? -1 : bt, rs};
+    }
 }

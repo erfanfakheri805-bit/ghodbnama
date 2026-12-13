@@ -74,9 +74,9 @@ html[dir=rtl] .sec{letter-spacing:0}
 .ltr{direction:ltr;unicode-bidi:isolate}
 
 /* ------------------------------------------------------------ surfaces */
-.card{background:var(--surface);border:1px solid var(--line);border-radius:22px;padding:16px;-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px)}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:22px;padding:16px;}
 .card+.card{margin-top:12px}
-.list{background:var(--surface);border:1px solid var(--line);border-radius:22px;overflow:hidden;-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px)}
+.list{background:var(--surface);border:1px solid var(--line);border-radius:22px;overflow:hidden;}
 .li{display:flex;align-items:center;min-height:56px;padding:10px 14px;cursor:pointer;position:relative}
 .li+.li::before{content:'';position:absolute;top:0;left:14px;right:14px;height:1px;background:var(--line)}
 .li:active{background:var(--surface2)}
@@ -139,7 +139,7 @@ html[dir=rtl] .sw.on::after{transform:translateX(-21px)}
 
 /* ------------------------------------------------------------ compass */
 .dialwrap{position:relative;width:100%;max-width:370px;margin:4px auto 0}
-.halo{position:absolute;left:6%;right:6%;top:6%;bottom:6%;border-radius:50%;background:radial-gradient(closest-side,rgba(var(--a1rgb),.34),transparent 74%);-webkit-filter:blur(16px);filter:blur(16px);opacity:.7;transition:opacity .4s}
+.halo{position:absolute;left:0;right:0;top:0;bottom:0;border-radius:50%;background:radial-gradient(closest-side,rgba(var(--a1rgb),.30),rgba(var(--a1rgb),.10) 62%,transparent 80%);opacity:.7;transition:opacity .4s}
 .dialwrap.al .halo{opacity:1}
 #dial svg{position:relative;width:100%;height:auto}
 .d-face{fill:url(#gFace)}
@@ -227,7 +227,7 @@ html[dir=rtl] .chip{padding:0 6px 0 14px}
 
 /* ------------------------------------------------------------ dock, sheets, toast */
 #dock{position:absolute;left:14px;right:14px;bottom:14px;height:66px;border-radius:26px;display:flex;padding:0 6px;z-index:8;
-  background:var(--dock);border:1px solid var(--line);-webkit-backdrop-filter:blur(22px);backdrop-filter:blur(22px);box-shadow:var(--shadow)}
+  background:var(--dock);border:1px solid var(--line);;box-shadow:var(--shadow)}
 .dk{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;color:var(--faint);font-size:10.5px;font-weight:700;cursor:pointer;position:relative}
 .dk .pill{width:48px;height:30px;border-radius:15px;display:flex;align-items:center;justify-content:center;margin-bottom:2px;transition:background .2s,color .2s}
 .dk.on{color:var(--text)}
@@ -334,3 +334,19 @@ html[dir=rtl] .dk .bd{left:calc(50% + 6px)}html[dir=ltr] .dk .bd{right:calc(50% 
 
 .li>.sw,.li>.tag,.li>button.btn,.li>button.ibtn{margin-inline-start:10px}
 .li>.btn+.btn{margin-inline-start:6px}
+
+.d-cone{fill:rgba(var(--a1rgb),.17);stroke:none}
+.dialwrap.near .d-cone{fill:rgba(var(--a1rgb),.10)}
+.dialwrap.near .d-ptr-line,.dialwrap.near .d-ptr-head{opacity:.35}
+.dialwrap.near .halo{animation:breathe 1.8s ease-in-out infinite}
+@keyframes breathe{0%,100%{opacity:.55}50%{opacity:1}}
+.dial-hint{display:none}
+.conn{cursor:pointer}
+.rl{display:flex;align-items:center;padding:9px 0}
+.rl+.rl{border-top:1px solid var(--line)}
+.rl .grow{min-width:0}
+.rl i{width:10px;height:10px;border-radius:50%;background:var(--faint);margin-inline-end:10px;flex:none}
+.rl i.on{background:var(--good)}.rl i.connecting{background:var(--warn)}.rl i.off{background:var(--bad)}
+.numrow{display:flex;align-items:center;height:46px;padding:0 4px}
+.numrow+.numrow{border-top:1px solid var(--line)}
+.bigdeg{font-size:44px;font-weight:800;text-align:center;letter-spacing:-1px}

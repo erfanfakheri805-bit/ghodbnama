@@ -33,3 +33,6 @@ Connect with a short code (no account, no phone number), use several circles, en
 - Boot completed: restarts sharing after reboot when the user enabled it.
 - Internet: encrypted relay between phones.
 - Vibrate / Wake lock: haptic feedback and keeping sharing alive while the screen is off.
+- SMS (SEND_SMS / RECEIVE_SMS): optional "offline backup" — when a protected phone has no internet it sends an encrypted location text to the numbers the user typed; the other phone reads only these texts (prefix HM1:) to update the compass. No other SMS content is read or stored.
+  (Google Play restricts SMS permissions. To publish on Google Play remove the two <uses-permission> lines for SMS and the SmsReceiver from AndroidManifest.xml.)
+- Background location (ACCESS_BACKGROUND_LOCATION) is optional and only used while sharing is on.
